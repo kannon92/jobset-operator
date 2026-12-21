@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	v1 "k8s.io/client-go/listers/apps/v1"
 	listerscorev1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
 	operatorv1 "github.com/openshift/api/operator/v1"
@@ -201,17 +202,29 @@ func (t *TargetConfigReconciler) sync(ctx context.Context, syncCtx factory.SyncC
 	if err != nil {
 		return err
 	}
-	_, _, err = t.managePrometheusRole(ctx, ownerReference)
+	serviceMonitorRegistered, err := isResourceRegistered(t.discoveryClient, schema.GroupVersionKind{
+		Group:   "monitoring.coreos.com",
+		Version: "v1",
+		Kind:    "ServiceMonitor",
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("unable to check if ServiceMonitor is registered: %w", err)
 	}
-	_, _, err = t.managePrometheusRoleBinding(ctx, ownerReference)
-	if err != nil {
-		return err
-	}
-	_, _, err = t.manageServiceMonitor(ctx, ownerReference)
-	if err != nil {
-		return err
+	if serviceMonitorRegistered {
+		_, _, err = t.managePrometheusRole(ctx, ownerReference)
+		if err != nil {
+			return err
+		}
+		_, _, err = t.managePrometheusRoleBinding(ctx, ownerReference)
+		if err != nil {
+			return err
+		}
+		_, _, err = t.manageServiceMonitor(ctx, ownerReference)
+		if err != nil {
+			return err
+		}
+	} else {
+		klog.V(4).Infof("ServiceMonitor CRD (monitoring.coreos.com/v1) is not registered on the cluster, skipping Prometheus monitoring resources")
 	}
 
 	configMap, _, err := t.manageConfigMap(ctx, ownerReference)

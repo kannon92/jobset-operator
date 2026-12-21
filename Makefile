@@ -98,3 +98,62 @@ clean:
 	$(RM) -r ./_tmp
 	$(RM) -r ./_output
 .PHONY: clean
+
+KIND ?= kind
+KIND_CLUSTER_NAME ?= jobset-operator
+KIND_KUBE_CONTEXT := kind-$(KIND_CLUSTER_NAME)
+KUBECTL ?= kubectl
+CONTAINER_TOOL ?= docker
+DOCKERFILE ?= Dockerfile
+OPERATOR_IMAGE ?= localhost/jobset-operator:dev
+OPERAND_IMAGE ?= registry.k8s.io/jobset/jobset:v0.11.0
+CERT_MANAGER_VERSION ?= v1.17.0
+
+.PHONY: kind-up
+kind-up:
+	$(KIND) get clusters | grep -qx '$(KIND_CLUSTER_NAME)' || $(KIND) create cluster --name '$(KIND_CLUSTER_NAME)'
+
+.PHONY: kind-down
+kind-down:
+	$(KIND) delete cluster --name '$(KIND_CLUSTER_NAME)'
+
+.PHONY: kind-install-cert-manager
+kind-install-cert-manager: kind-up
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' apply -f https://github.com/cert-manager/cert-manager/releases/download/$(CERT_MANAGER_VERSION)/cert-manager.yaml
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' -n cert-manager wait --for=condition=Available deployment --all --timeout=2m
+
+.PHONY: kind-build-image
+kind-build-image:
+	$(CONTAINER_TOOL) build -f '$(DOCKERFILE)' -t '$(OPERATOR_IMAGE)' .
+
+.PHONY: kind-load-image
+kind-load-image: kind-up kind-build-image
+ifeq ($(notdir $(CONTAINER_TOOL)),podman)
+	mkdir -p _output
+	$(CONTAINER_TOOL) save -o _output/jobset-operator.tar '$(OPERATOR_IMAGE)'
+	$(KIND) load image-archive _output/jobset-operator.tar --name '$(KIND_CLUSTER_NAME)'
+	$(RM) _output/jobset-operator.tar
+else
+	$(KIND) load docker-image '$(OPERATOR_IMAGE)' --name '$(KIND_CLUSTER_NAME)'
+endif
+
+.PHONY: kind-deploy
+kind-deploy: kind-up kind-install-cert-manager kind-load-image
+	$(RM) -r _output/kind-deploy
+	mkdir -p _output/kind-deploy
+	cp deploy/*.yaml _output/kind-deploy/
+	sed -e 's|\$${OPERATOR_IMAGE}|$(OPERATOR_IMAGE)|g' \
+		-e 's|\$${OPERAND_IMAGE}|$(OPERAND_IMAGE)|g' \
+		-e 's|imagePullPolicy: Always|imagePullPolicy: IfNotPresent|g' \
+		deploy/12_deployment.yaml > _output/kind-deploy/12_deployment.yaml
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' apply --server-side -f _output/kind-deploy/00_jobset-operator.crd.yaml
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' wait --for=condition=Established crd/jobsetoperators.operator.openshift.io --timeout=60s
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' apply --server-side -f _output/kind-deploy/
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' -n openshift-jobset-operator wait deployment/jobset-operator --for=create --timeout=2m
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' -n openshift-jobset-operator wait deployment/jobset-operator --for=condition=Available --timeout=5m
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' -n openshift-jobset-operator wait deployment/jobset-controller-manager --for=create --timeout=2m
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' -n openshift-jobset-operator wait deployment/jobset-controller-manager --for=condition=Available --timeout=5m
+
+.PHONY: kind-undeploy
+kind-undeploy:
+	$(KUBECTL) --context '$(KIND_KUBE_CONTEXT)' delete --ignore-not-found -f deploy/
